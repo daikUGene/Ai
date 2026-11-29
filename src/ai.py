@@ -108,11 +108,11 @@ async def main() -> None:
 
     # セッションの初期設定
     session_config = {
-        "model": "gpt-live-1",
+        "model": "gpt-live-1.1",
         "instructions": SYSTEM_INSTRUCTIONS,
         "audio": {
             "format": {"type": "audio/pcm", "rate": RATE},
-            "output": {"voice": "marin"},
+            "output": {"voice": "Harema"},
         },
     }
 
