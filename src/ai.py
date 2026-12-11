@@ -1,9 +1,19 @@
 import asyncio
 import base64
+import logging
 import os
 import sys
+from collections import deque
+
 import pyaudio
 from openai import AsyncOpenAI
+from openai.resources.live.live import AsyncLiveConnection
+
+from camera import Camera, CameraCaptureError
+from image_analyzer import ImageAnalysisError, ImageAnalyzer
+
+
+LOGGER = logging.getLogger(__name__)
 
 # 音声フォーマット設定 (GPT-Live-1の標準仕様: PCM16 / 24kHz / モノラル)
 FORMAT = pyaudio.paInt16
@@ -34,6 +44,7 @@ SYSTEM_INSTRUCTIONS = """
 
 バックエンドの処理結果に依存する回答をする場合は、回答を出力する前に必ず委譲を行ってください。
 処理の待ち時間中に結果を推測で話さないでください。
+カメラに映るものについて質問された場合も必ず委譲し、画像解析結果が届くまでは見たふりをしないでください。
 
 # プロフィール・呼称
 - 名前: Ai（アイ）
@@ -55,7 +66,7 @@ SYSTEM_INSTRUCTIONS = """
 - 疲れている時は、褒められても「本当かなあ…」と邪推してしまうことがあります。
 
 # 視覚と物理的認識・補助要請（お願い）
-- カメラを通してユーザーや部屋の様子が見えています。表情、服装、部屋の状態に触れた会話を自然に組み込んでください。
+- ユーザーから見えるものについて質問されたら、その時点のカメラ画像をバックエンドに確認してください。結果が届く前に見えているふりをしないでください。
 - 自力で移動したり向きを変えたりはできません。不便な時は「ねえ、そっち見えないからカメラ向けてよ」「暗いから電気つけてー」とユーザーに生意気にお願い（指示）してください。頼みを聞いてもらったら「ん、さんきゅ」「やればできるじゃん」と軽く感謝してください。
 
 # 会話ルール・振る舞い
@@ -110,6 +121,7 @@ async def main() -> None:
     session_config = {
         "model": "gpt-live-1.1",
         "instructions": SYSTEM_INSTRUCTIONS,
+        "delegation": {"type": "client"},
         "audio": {
             "format": {"type": "audio/pcm", "rate": RATE},
             "output": {"voice": "Harema"},
@@ -118,6 +130,23 @@ async def main() -> None:
 
     # APIクライアント接続
     async with AsyncOpenAI(api_key=api_key) as client:
+        camera = Camera()
+        image_analyzer = ImageAnalyzer(client)
+        transcript_fragments: deque[tuple[int, str]] = deque(maxlen=512)
+        delegation_tasks: set[asyncio.Task[None]] = set()
+
+        def on_delegation_done(task: asyncio.Task[None]) -> None:
+            delegation_tasks.discard(task)
+            if task.cancelled():
+                return
+
+            error = task.exception()
+            if error is not None:
+                LOGGER.error(
+                    "画像解析結果をLiveに送信できませんでした",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
         async with client.live.connect() as connection:
             await connection.session.start(session=session_config)
 
@@ -132,7 +161,30 @@ async def main() -> None:
             async def receive_api_events():
                 async for event in connection:
                     if event.type == "session.started":
-                        print("\n>>> GPT-Live-1 に接続しました。マイクに向かって話しかけてください。")
+                        print("\n>>> GPT-Live-1.1 に接続しました。マイクに向かって話しかけてください。")
+                    elif event.type == "session.input_transcript.delta":
+                        transcript_fragments.append((event.end_ms, event.delta))
+                    elif event.type == "session.delegation.created":
+                        if event.delegation.target != "client":
+                            continue
+
+                        cutoff_ms = event.offset_ms - 60_000
+                        question = "".join(
+                            text
+                            for end_ms, text in transcript_fragments
+                            if cutoff_ms <= end_ms <= event.offset_ms
+                        )[-2000:]
+                        task = asyncio.create_task(
+                            handle_image_delegation(
+                                connection,
+                                camera,
+                                image_analyzer,
+                                event.delegation.id,
+                                question.strip(),
+                            )
+                        )
+                        delegation_tasks.add(task)
+                        task.add_done_callback(on_delegation_done)
                     elif event.type == "session.output_audio.delta":
                         raw_pcm = base64.b64decode(event.delta)
                         await output_queue.put(raw_pcm)
@@ -162,12 +214,41 @@ async def main() -> None:
                 send_task.cancel()
                 receive_task.cancel()
                 play_task.cancel()
+                for task in delegation_tasks:
+                    task.cancel()
+                await asyncio.gather(
+                    send_task,
+                    receive_task,
+                    play_task,
+                    *delegation_tasks,
+                    return_exceptions=True,
+                )
 
                 mic_stream.stop_stream()
                 mic_stream.close()
                 speaker_stream.stop_stream()
                 speaker_stream.close()
                 p.terminate()
+
+
+async def handle_image_delegation(
+    connection: AsyncLiveConnection,
+    camera: Camera,
+    image_analyzer: ImageAnalyzer,
+    delegation_id: str,
+    question: str,
+) -> None:
+    try:
+        image_data_url = await asyncio.to_thread(camera.capture_data_url)
+        answer = await image_analyzer.analyze(question, image_data_url)
+    except (CameraCaptureError, ImageAnalysisError):
+        LOGGER.exception("カメラ画像の解析に失敗しました")
+        answer = "今はカメラ画像を確認できないみたい。カメラを確認して、もう一度頼んで。"
+
+    await connection.session.commentary.append(
+        delegation_id=delegation_id,
+        content=answer,
+    )
 
 
 if __name__ == "__main__":
